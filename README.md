@@ -1,4 +1,4 @@
-         #  HiTSeg: Hierarchical Clinical Knowledge-Guided Multimodal Fusion for 3D Gastrointestinal Tumor Segmentation
+## HiTSeg: Hierarchical Clinical Knowledge-Guided Multimodal Fusion for 3D Gastrointestinal Tumor Segmentation
 
 
 Full README and code will coming soon!
