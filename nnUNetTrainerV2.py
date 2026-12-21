@@ -1,4 +1,3 @@
-# nnunet/training/network_training/nnUNetTrainerV2.py
 
 from collections import OrderedDict
 from typing import Tuple, List, Optional
@@ -33,13 +32,6 @@ from batchgenerators.utilities.file_and_folder_operations import maybe_mkdir_p, 
 from nnunet.inference.segmentation_export import save_segmentation_nifti_from_softmax
 
 class nnUNetTrainerV2(nnUNetTrainer):
-    """
-    在原版 nnUNetTrainerV2 基础上：
-    - 支持把 batch 文本提示传入网络（Generic_UNet 内部的 SAT 分支会用到）
-    - 若网络返回 sat_logits，则在分割主损失之外叠加一个 SAT 的 BCE（权重由 env 配置）
-    - 额外做了一层健壮性处理：当偶发 target 不是 list/tuple（未做深监督下采样）时自动构造多尺度标签
-    """
-
     def __init__(
         self, plans_file, fold, output_folder=None, dataset_directory=None,
         batch_dice=True, stage=None, unpack_data=True, deterministic=True, fp16=False
@@ -47,14 +39,14 @@ class nnUNetTrainerV2(nnUNetTrainer):
         super().__init__(plans_file, fold, output_folder, dataset_directory, batch_dice, stage, unpack_data,
                          deterministic, fp16)
 
-        # 训练设置（原版）
-        self.max_num_epochs = int(os.getenv("NNUNET_MAX_EPOCHS", "300"))  # 命令行可覆盖
+
+        self.max_num_epochs = int(os.getenv("NNUNET_MAX_EPOCHS", "300"))  
         self.initial_lr = 1e-2
         self.deep_supervision_scales = None
         self.ds_loss_weights = None
         self.pin_memory = True
 
-        # === 文本 / SAT 相关（简单可配）===
+
         self.text_csv_path = os.getenv(
             "NNUNET_HINT_CSV",
             os.path.join(os.path.dirname(__file__), "..", "..", "network_architecture", "hint_3_region.csv")
@@ -62,13 +54,10 @@ class nnUNetTrainerV2(nnUNetTrainer):
         self.text_default = os.getenv("NNUNET_TEXT_DEFAULT", "condition")
         self.text_id_col = os.getenv("NNUNET_TEXT_ID_COL", "id")
         self.text_col = os.getenv("NNUNET_TEXT_COL", "text")
-
-        # SAT 分支损失权重（仅当网络 forward 返回 sat_logits 时才会生效）
         self.lambda_sat = float(os.getenv("NNUNET_SAT_LAMBDA", "0.1"))
-        # 是否把前景定义为 "标签>0" 的并集（多类时会合并所有非0类）
         self.sat_foreground_any = bool(int(os.getenv("NNUNET_SAT_FG_ANY", "1")))
 
-        # === add: T2S/TVC 开关 ===
+
         self.t2s_enable = bool(int(os.getenv("NNUNET_T2S_ENABLE", "1")))
         self.tvc_enable = bool(int(os.getenv("NNUNET_TVC_ENABLE", "1")))
         self.lambda_tvc = float(os.getenv("NNUNET_TVC_LAMBDA", "0.05"))
@@ -78,52 +67,30 @@ class nnUNetTrainerV2(nnUNetTrainer):
         self.tvc_drop_hardk = int(os.getenv("NNUNET_TVC_DROP_HARDK", "64"))
         self.tvc_top_tokens = int(os.getenv("NNUNET_TVC_TOPTOK", "4"))
 
-        # === improvement: Text Dropout (classifier-free guidance style) ===
+  
         self.text_drop_prob = float(os.getenv("NNUNET_TEXT_DROP_PROB", "0.0"))
-        # === improvement: SAT weighted BCE for fg/bg imbalance ===
         self.sat_pos_weight_max = float(os.getenv("NNUNET_SAT_POS_WEIGHT_MAX", "1.0"))
-        # === improvement: TVC dynamic hard-neg schedule ===
         self.tvc_dynamic_hardk = bool(int(os.getenv("NNUNET_TVC_DYNAMIC_HARDK", "0")))
-        # === improvement: TVC multi-scale ===
         self.tvc_multiscale = bool(int(os.getenv("NNUNET_TVC_MULTISCALE", "0")))
-
-        # === 多粒度 ↔ 多尺度门控（阶段1：匹配 vs 反向 决定性实验）===
-        # 粒度按"病灶最大直径(cm)"从文本解析；尺度由 SAT head 的 low/mid/high 三个 key 表示
-        #   low  = 最粗尺度(u_low, 深层/大感受野) → 适合大病灶
-        #   high = 最细尺度(u_high, 高分辨率)     → 适合小病灶
-        # NNUNET_GRAN_MODE:
-        #   off     = 不启用，行为与原版完全一致（默认）
-        #   uniform = 启用解析与日志，但所有尺度等权（对照基线：纯"多尺度正则"）
-        #   match   = 大病灶→粗尺度, 小病灶→细尺度（假设：尺寸-感受野对齐有效）
-        #   reverse = 反向接线（证伪对照）
         self.gran_mode = os.getenv("NNUNET_GRAN_MODE", "off").strip().lower()
-        self.gran_small_max_cm = float(os.getenv("NNUNET_GRAN_SMALL_MAX_CM", "2.0"))  # <  此值=小
-        self.gran_large_min_cm = float(os.getenv("NNUNET_GRAN_LARGE_MIN_CM", "4.0"))  # >= 此值=大
-        # 非聚焦尺度的权重（0=只在匹配尺度监督；>0=其余尺度仍保留弱监督）
+        self.gran_small_max_cm = float(os.getenv("NNUNET_GRAN_SMALL_MAX_CM", "2.0"))  
+        self.gran_large_min_cm = float(os.getenv("NNUNET_GRAN_LARGE_MIN_CM", "4.0"))  
         self.gran_off_weight = float(os.getenv("NNUNET_GRAN_OFF_WEIGHT", "0.0"))
-        # 粒度来源：text=从文本解析直径/T分期；mask=用GT前景体素数（2档、按batch中位数均衡）
         self.gran_source = os.getenv("NNUNET_GRAN_SOURCE", "mask").strip().lower()
-        # mask 模式的大/小阈值（体素数）；<=0 表示按每个 batch 的中位数动态劈分（推荐，零配置）
         self.gran_mask_vox = float(os.getenv("NNUNET_GRAN_MASK_VOX", "0"))
         self._gran_logged = False
-
-        # === 方向1：分割-报告尺寸一致性损失 ===
-        # 从软分割算等效直径，与报告"tumor size(cm)"做 Huber 一致性；
-        # 仅在"肿瘤完整落在 patch 内(未触边)"时施加，避免裁剪导致体积不完整。
-        self.lambda_size   = float(os.getenv("NNUNET_SIZE_LAMBDA", "0"))       # 0=关闭
-        self.size_tumor_cls = int(os.getenv("NNUNET_SIZE_TUMOR_CLASS", "2"))   # 肿瘤类别索引
-        self.size_calib    = float(os.getenv("NNUNET_SIZE_CALIB", "1.0"))      # 等效直径→报告直径的标定
-        self.size_huber    = float(os.getenv("NNUNET_SIZE_HUBER", "1.0"))      # Huber delta(cm)
+        self.lambda_size   = float(os.getenv("NNUNET_SIZE_LAMBDA", "0"))       
+        self.size_tumor_cls = int(os.getenv("NNUNET_SIZE_TUMOR_CLASS", "2"))   
+        self.size_calib    = float(os.getenv("NNUNET_SIZE_CALIB", "1.0"))     
+        self.size_huber    = float(os.getenv("NNUNET_SIZE_HUBER", "1.0"))     
         self._size_re = re.compile(
             r'(?:tumor\s*size|max\s*diameter|size)[:\s]*([0-9]+(?:\.[0-9]+)?)\s*cm', re.IGNORECASE)
         self._voxel_vol_cm3 = None   # 懒加载(需 plans)
         self._size_logged = False
-
-        # 文本映射缓存
         self._text_map: dict = {}
         self._text_map_loaded = False
 
-    # -------------------- 文本工具 --------------------
+
 
     def _safe_strip_ext(self, fn: str) -> str:
         b = os.path.basename(str(fn))
@@ -162,11 +129,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
         self._text_map_loaded = True
 
     def _batch_texts_from_datadict(self, data_dict) -> Optional[List[str]]:
-        """
-        从 data_dict 的 keys/properties 中解析每个样本的 case_id -> 文本。
-        若失败则返回默认文本。
-        支持 Text Dropout：以 self.text_drop_prob 概率随机替换为默认文本。
-        """
+   
         import random
         B = int(data_dict['data'].shape[0])
         texts = [self.text_default] * B
@@ -194,7 +157,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
                     texts[i] = self._text_map.get(cid, self.text_default)
             return texts
 
-        # —— 宽松兜底：从 keys 或 properties 里抽数字/基名再匹配一次 ——
+
         try:
             lowmap = {str(k).strip().strip("'\"").lower(): v for k, v in self._text_map.items()}
             import re, os.path as osp
@@ -203,7 +166,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
             B = int(data_dict['data'].shape[0])
 
             def _base_from_key_or_prop(i):
-                # 1) 先试 properties.list_of_data_files
                 if isinstance(props, (list, tuple)) and i < len(props):
                     p = props[i]
                     if isinstance(p, dict):
@@ -215,7 +177,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
                             else:
                                 b = osp.splitext(b)[0]
                             return b
-                # 2) 回退 keys
+        
                 if keys is not None and i < len(keys):
                     return str(keys[i])
                 return ""
@@ -227,9 +189,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 cands = []
                 if b:
                     cands += [b, b.split("_")[0]]
-                    # 抽取长数字
                     cands += re.findall(r"\d{6,}", b)
-                # 归一化后查表
                 hit = None
                 for c in cands:
                     c = str(c).strip().strip("'\"").lower()
@@ -243,7 +203,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
 
         return texts
 
-    # -------------------- 原版 initialize 流程 --------------------
+  
 
     def initialize(self, training=True, force_load_plans=False):
         if not self.was_initialized:
@@ -255,7 +215,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
             self.process_plans(self.plans)
             self.setup_DA_params()
 
-            # 深监督权重（原版）
+       
             net_numpool = len(self.net_num_pool_op_kernel_sizes)
             weights = np.array([1 / (2 ** i) for i in range(net_numpool)])
             mask = np.array([True] + [True if i < net_numpool - 1 else False for i in range(1, net_numpool)])
@@ -287,23 +247,23 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 )
                 from batchgenerators.dataloading.single_threaded_augmenter import SingleThreadedAugmenter
 
-                # 用非确定性 augmenter（较少 worker 退出竞态）
+        
                 self.tr_gen, self.val_gen = get_moreDA_augmentation(
                     self.dl_tr, self.dl_val,
                     self.data_aug_params['patch_size_for_spatialtransform'],
                     self.data_aug_params,
                     deep_supervision_scales=self.deep_supervision_scales,
                     pin_memory=self.pin_memory,
-                    use_nondetMultiThreadedAugmenter=True  # <== 修改这里
+                    use_nondetMultiThreadedAugmenter=True 
                 )
 
-                # —— 验证改成单线程，彻底规避后台线程在收尾阶段报错 ——
+             
                 try:
                     val_transform = getattr(self.val_gen, 'transform', None)
-                    # 先把多线程验证的后台线程收掉
+          
                     if hasattr(self.val_gen, "_finish"):
                         self.val_gen._finish()
-                    # 换成单线程版本（功能等价，稳定退出）
+                    
                     self.val_gen = SingleThreadedAugmenter(self.dl_val, val_transform)
                     self.print_to_log_file(
                         "[DA] validation pipeline -> SingleThreadedAugmenter (no background threads).")
@@ -351,12 +311,11 @@ class nnUNetTrainerV2(nnUNetTrainer):
             self.network.cuda()
         self.network.inference_apply_nonlin = softmax_helper
 
-        # 兼容单头/多头两种实现
+
         has_core = all(hasattr(self.network, n) for n in ("sat_text", "sat_pool", "sat_qdec"))
         has_head = hasattr(self.network, "sat_head") or hasattr(self.network, "sat_heads")
         has_sat = bool(getattr(self.network, "use_sat", False) and has_core and has_head)
 
-        # 一点儿可读性日志（可留可删）
         heads_list = list(getattr(self.network, "sat_heads", {}).keys()) if hasattr(self.network, "sat_heads") else (
             ["legacy"] if hasattr(self.network, "sat_head") else [])
         u_low = getattr(self.network, "u_low", None)
@@ -393,7 +352,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
                                          weight_decay=self.weight_decay, momentum=0.99, nesterov=True)
         self.lr_scheduler = None
 
-    # -------------------- 验证 / 预测（保持与原版一致） --------------------
+  
 
     def run_online_evaluation(self, output, target):
         target = target[0] if isinstance(target, (tuple, list)) else target
@@ -427,74 +386,61 @@ class nnUNetTrainerV2(nnUNetTrainer):
                             all_in_gpu: bool = False,
                             use_texts: bool = True,
                             text_override=None):
-        """
-        离线验证：与原 validate 等价，但对每个病例自动注入对应的文本到 forward(..., texts=[])
-        不依赖 nnunet.inference.predict 的模块函数，直接调用 Trainer 自带的
-        predict_preprocessed_data_return_seg_and_softmax。
-
-        use_texts=False：消融用的"无文本推理"。除了 forward 里 texts=None（网络内
-        T2S/SCT/FiLM/XATTN 等文本分支整条跳过）之外，其余流程（通道对齐、滑窗、
-        导出命名）与带文本推理完全一致，因此两者的指标可以直接对比。
-        也可用环境变量 NNUNET_VAL_NO_TEXT=1 强制关闭。
-
-        text_override：文本内容层面的对照/鲁棒性测试，模块全部照常运行（网络在分布内）。
-            str  -> 所有病例都用这一句，抹掉病例特异信息（中性文本对照）
-            dict -> case_id -> 文本，用于喂错配报告等鲁棒性测试
-        """
+    
         if int(os.getenv("NNUNET_VAL_NO_TEXT", "0")):
             use_texts = False
         if (not use_texts) and (text_override is not None):
             raise ValueError("use_texts=False 时 text_override 不会生效，别同时给这两个参数")
 
-        # 仅主输出做推理
+
         old_do_ds = getattr(self.network, "do_ds", False)
         self.network.do_ds = False
 
-        # 输出目录
+   
         out_dir = join(self.output_folder, validation_folder_name)
         maybe_mkdir_p(out_dir)
 
-        # 文本映射（CSV）
+
         if hasattr(self, "_lazy_load_text_csv"):
             self._lazy_load_text_csv()
         text_default = getattr(self, "text_default", "The lesion site is colon.")
 
-        # 数据集字典（验证集优先；没有则用 self.dataset）
+     
         dset = getattr(self, "dataset_val", None)
         if not dset:
             dset = getattr(self, "dataset", {})
         keys = list(dset.keys())
 
-        # 提取 case id 的两段小工具
+
         def _safe_strip_ext(p: str) -> str:
             b = osp.basename(p)
             return b[:-4] if b.endswith(".npz") else osp.splitext(b)[0]
 
         def _cid_from_any(k: str, v) -> str:
-            # 支持几种常见存储：v 可能是 str(npz路径) 或 dict({'data_file':..., 'properties_file':...})
+          
             if isinstance(v, str) and v.endswith(".npz"):
                 base = _safe_strip_ext(v)
             elif isinstance(v, dict) and "data_file" in v:
                 base = _safe_strip_ext(v["data_file"])
             else:
                 base = str(k)
-            # 形如 "12345678" 或 "12345678_0000" -> 取下划线前
+           
             return base.split("_")[0]
 
         mirror_axes = self.data_aug_params.get("mirror_axes", (0, 1, 2))
         step_size = self.data_aug_params.get("step_size", step_size)
 
-        # 逐例推理
+      
         orig_net = self.network
         try:
             for k in keys:
                 item = dset[k]
-                # 找到预处理后的 .npz 和 .pkl
+               
                 if isinstance(item, str) and item.endswith(".npz"):
                     data_file = item
                     props_file = data_file[:-4] + ".pkl"
                 elif isinstance(item, dict):
-                    # 标准 nnU-Net 训练集结构
+                  
                     data_file = item.get("data_file") or item.get("data")
                     props_file = item.get("properties_file") or \
                                  (data_file[:-4] + ".pkl" if data_file and data_file.endswith(".npz") else None)
@@ -504,19 +450,19 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 assert isfile(data_file), f"[VAL] missing npz: {data_file}"
                 assert props_file is None or isfile(props_file), f"[VAL] missing pkl: {props_file}"
 
-                # 读取 data/props
+            
                 npz = np.load(data_file)
                 if "data" in npz.files:
                     d = npz["data"].astype(np.float32)  # [C, Z, Y, X]（nnU-Net 习惯）
                 else:
-                    # 兼容其他键名
+                  
                     d = list(npz.values())[0].astype(np.float32)
                 props = None
                 if props_file is not None:
                     with open(props_file, "rb") as f:
                         props = pickle.load(f)
 
-                # === INSERT 1: 对齐输入通道到网络期望值（防止 C 不一致崩溃） ===
+               
                 expected_c = getattr(self, "num_input_channels", None)
                 if expected_c is None:
                     for m in self.network.modules():
@@ -536,9 +482,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
                         self.print_to_log_file(f"[VAL] pad channels: {C} -> {expected_c}")
                     pad = np.zeros((expected_c - C, *d.shape[1:]), dtype=d.dtype)
                     d = np.concatenate([d, pad], axis=0)
-                # === END INSERT 1 ===
-                # === INSERT 2: 稳健获取病例ID并从 _text_map 多候选匹配 ===
-                # 确保文本映射加载
+               
                 if not hasattr(self, "_text_map"):
                     if hasattr(self, "_lazy_load_text_csv"):
                         self._lazy_load_text_csv()
@@ -550,31 +494,30 @@ class nnUNetTrainerV2(nnUNetTrainer):
 
                 def _cid_candidates(k, item, props):
                     cands = []
-                    # 1) props 常见字段
+                  
                     if isinstance(props, dict):
                         for key in ["original_case_identifier", "case_identifier", "case_id", "patient_id", "pid"]:
                             if key in props and props[key]:
                                 cands.append(str(props[key]))
-                    # 2) 路径基名
+               
                     if isinstance(item, str):
                         base = _basename_wo_ext(item)
                         cands += [base, base.split("_")[0]]
                     elif isinstance(item, dict) and ("data_file" in item):
                         base = _basename_wo_ext(item["data_file"])
                         cands += [base, base.split("_")[0]]
-                    # 3) 键名本身
+         
                     cands += [str(k), _basename_wo_ext(k)]
-                    # 4) 提取长数字串（如 10970240）
+                  
                     for s in list(cands):
                         m = re.findall(r"\d{6,}", s)
                         cands += m
-                    # 5) 归一化（去空格、去引号、lower）
+              
                     normed = []
                     for s in cands:
                         s = str(s).strip().strip("'\"").lower()
                         if s:
                             normed.append(s)
-                    # 去重，保持顺序
                     seen = set();
                     uniq = []
                     for s in normed:
@@ -587,8 +530,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 txt = None
                 hit_key = None
                 if hasattr(self, "_text_map") and isinstance(self._text_map, dict):
-                    # 统一把 _text_map 的键也 lower
-                    # （若已做过，可跳过；这里做一遍安全）
                     if not hasattr(self, "_text_map_lower"):
                         self._text_map_lower = {str(kk).strip().strip("'\"").lower(): vv for kk, vv in
                                                 self._text_map.items()}
@@ -600,9 +541,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 if txt is None:
                     txt = text_default
 
-                # === 消融/鲁棒性：覆盖本例文本 ===
-                # text_override 为 str  -> 所有病例都用这一句（中性文本对照）
-                # text_override 为 dict -> 按 case id 查表（错配报告等鲁棒性测试）
                 override_tag = ""
                 if text_override is not None:
                     if isinstance(text_override, str):
@@ -631,19 +569,10 @@ class nnUNetTrainerV2(nnUNetTrainer):
                     f"{override_tag} use='{(txt if isinstance(txt, str) else str(txt))[:64]}'"
                     + ("  (texts=None，文本分支不参与推理)" if not use_texts else "")
                 )
-                # if int(os.getenv("NNUNET_VAL_LOG", "0")):
-                #     self.print_to_log_file(
-                #         f"[VAL] key={k} cid_try={cid_list[:4]} -> hit={hit_key is not None} use='{(txt if isinstance(txt, str) else str(txt))[:64]}'")
-                # === END INSERT 2 ===
-
-                # === INSERT 3: 注入 texts 的猴补丁 forward（并强制返回 logits Tensor） ===
-                # === improvement: text ensemble — average predictions from multiple text variants ===
                 text_ensemble_n = int(os.getenv("NNUNET_TEXT_ENSEMBLE", "1"))
                 orig_forward = self.network.forward
 
                 if not use_texts:
-                    # 消融：完全不给文本 -> generic_UNet.forward 里 have_text=False，
-                    # T2S / SCT / FiLM / XATTN / QINJECT 全部跳过，走纯影像分支
                     def _forward_with_texts(self_net, x, *f_args, **f_kwargs):
                         f_kwargs = dict(f_kwargs) if f_kwargs else {}
                         f_kwargs['texts'] = None
@@ -695,10 +624,9 @@ class nnUNetTrainerV2(nnUNetTrainer):
                         return out
 
                 self.network.forward = types.MethodType(_forward_with_texts, self.network)
-                # === END INSERT 3 ===
+             
 
                 try:
-                    # —— 滑窗推理（保持你原来的 do_mirroring/step_size/gaussian 等） ——
                     seg, softmax = self.predict_preprocessed_data_return_seg_and_softmax(
                         d,
                         do_mirroring=do_mirroring,
@@ -710,13 +638,11 @@ class nnUNetTrainerV2(nnUNetTrainer):
                         mixed_precision=self.fp16
                     )
                 finally:
-                    # 恢复 forward
                     self.network.forward = orig_forward
                     if hasattr(self.network, "_val_dbg_printed"):
                         delattr(self.network, "_val_dbg_printed")
 
-                # === INSERT 4: 兼容不同签名的 save_segmentation_nifti_from_softmax ===
-                # 处理转置（若 plans 里有）
+               
                 transpose_forward = self.plans.get("transpose_forward")
                 if transpose_forward is not None:
                     transpose_backward = self.plans.get("transpose_backward")
@@ -725,8 +651,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 out_nii = join(out_dir, f"{cid_list[0]}.nii.gz")  # 用首候选命名
                 region_class_order = getattr(self, "regions_class_order", None)
                 npz_file = (out_nii[:-7] + ".npz") if save_softmax else None
-
-                # 动态过滤不被接受的关键字
                 sig = inspect.signature(save_segmentation_nifti_from_softmax)
                 accepted = set(sig.parameters.keys())
 
@@ -740,12 +664,12 @@ class nnUNetTrainerV2(nnUNetTrainer):
                     "force_separate_z": None,
                     "order_z_is_anisotropic": None,
                 }
-                # 只保留签名里存在的键
+           
                 call_kwargs = {k: v for k, v in kwargs.items() if k in accepted and v is not None}
 
-                # 以"必需的前三个参数"为位置参数，其余按过滤后的 kwargs 传入
+
                 save_segmentation_nifti_from_softmax(softmax, out_nii, props, **call_kwargs)
-                # === END INSERT 4 ===
+
 
             self.print_to_log_file("[VAL] offline validation with texts finished.")
             return out_dir
@@ -769,31 +693,22 @@ class nnUNetTrainerV2(nnUNetTrainer):
         self.network.do_ds = ds
         return ret
 
-    # === add: helper to unpack old/new forward returns ===
+ 
     def _unpack_forward_out(self, out):
-        """
-        支持三种返回：
-        - seg_out
-        - (seg_out, sat_logits_tensor)
-        - (seg_out, {"sat_logits": {...}, "tvc_cache": {...}})
-        """
         if isinstance(out, tuple) and len(out) == 2:
             seg_out, aux = out
-            # 老式：第二项是 Tensor
             if torch.is_tensor(aux):
                 return seg_out, {"sat_logits": {"high": aux}, "tvc_cache": None}
             return seg_out, aux
         else:
             return out, None
 
-    # === add: SAT BCE (dict 支持) ===
-    # -------------------- 多粒度 ↔ 多尺度：从文本解析病灶尺寸 --------------------
+  
 
     _DIAM_RE = re.compile(r'(?:tumor\s*size|max\s*diameter|size)[:\s]*([0-9]+(?:\.[0-9]+)?)\s*cm', re.IGNORECASE)
     _TSTAGE_RE = re.compile(r'\bT\s*(?:stage\s*)?T?([1-4])', re.IGNORECASE)
 
     def _parse_diameter_cm(self, text: str):
-        """从文本中解析最大直径(cm)；解析不到返回 None。"""
         if not text:
             return None
         m = self._DIAM_RE.search(text)
@@ -805,10 +720,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
         return None
 
     def _granularity_bin(self, text: str) -> int:
-        """
-        返回粒度档：2=大, 1=中, 0=小, -1=未知。
-        优先用直径(cm)；缺失时用 T 分期兜底（T4→大, T3→中, T1/T2→小）。
-        """
         cm = self._parse_diameter_cm(text)
         if cm is not None:
             if cm < self.gran_small_max_cm:
@@ -816,7 +727,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
             if cm >= self.gran_large_min_cm:
                 return 2
             return 1
-        # —— T 分期兜底 ——
+
         m = self._TSTAGE_RE.search(text or "")
         if m:
             t = int(m.group(1))
@@ -824,11 +735,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
         return -1
 
     def _scale_key_for_bin(self, bin_idx: int):
-        """
-        给定粒度档，返回该样本应聚焦的 SAT 尺度 key；未知或 uniform 返回 None（=所有尺度等权）。
-          match  : 大(2)→low(粗),  中(1)→mid, 小(0)→high(细)
-          reverse: 大(2)→high(细), 中(1)→mid, 小(0)→low(粗)
-        """
         if bin_idx < 0 or self.gran_mode in ("off", "uniform"):
             return None
         if self.gran_mode == "match":
@@ -838,34 +744,27 @@ class nnUNetTrainerV2(nnUNetTrainer):
         return None
 
     def _batch_granularity_bins(self, texts, gt_bin):
-        """
-        返回 (bins, info)。bins[i] ∈ {2大,1中,0小,-1未知}。
-          source='mask': 用 GT 前景体素数；阈值<=0 时按本 batch 中位数劈成 大/小 两档（均衡、零配置）
-          source='text': 从文本解析直径/T分期（三档）
-        """
         B = gt_bin.shape[0]
         if self.gran_source == "mask":
-            fg = gt_bin.reshape(B, -1).sum(dim=1)  # [B] 前景体素数
+            fg = gt_bin.reshape(B, -1).sum(dim=1) 
             thr = self.gran_mask_vox
             bins = [-1] * B
             if thr > 0:
-                # 固定阈值：绝对尺寸判定
                 for b in range(B):
                     v = float(fg[b])
                     bins[b] = -1 if v <= 0 else (2 if v >= thr else 0)
                 info_thr = thr
             else:
-                # 动态：按 batch 内排名劈分（保证均衡，避免 B=2 时中位数退化）
                 valid = sorted([i for i in range(B) if float(fg[i]) > 0],
                                key=lambda i: float(fg[i]))
                 info_thr = 0.0
                 if len(valid) >= 2:
                     half = len(valid) // 2
                     for rank, i in enumerate(valid):
-                        bins[i] = 0 if rank < half else 2   # 下半→小(细尺度), 上半→大(粗尺度)
+                        bins[i] = 0 if rank < half else 2   
                     info_thr = float(fg[valid[half]])
                 elif len(valid) == 1:
-                    bins[valid[0]] = 2                       # 仅一个有效样本，无法对比
+                    bins[valid[0]] = 2                   
             return bins, {"thr_vox": info_thr, "fg": [int(x) for x in fg.tolist()]}
         else:
             bins = [self._granularity_bin(texts[i]) if (texts is not None and i < len(texts)) else -1
@@ -873,22 +772,14 @@ class nnUNetTrainerV2(nnUNetTrainer):
             return bins, {"thr_vox": None, "fg": None}
 
     def _compute_sat_loss_maybe(self, aux, target_ds, texts=None):
-        """
-        对每个尺度的 SAT logits（形如 [B, Lq, d, h, w]）：
-        - 将 GT 二值前景下采样到 (d,h,w)
-        - 沿 Lq 维复制，对齐后做 BCEWithLogits
-
-        当 NNUNET_GRAN_MODE != 'off' 时，按每个样本的病灶尺寸对"尺度×样本"加权：
-        聚焦尺度权重=1，其余尺度权重=gran_off_weight（默认0）。
-        gran_mode=='off' 时走与原版完全一致的路径。
-        """
+      
         if aux is None or aux.get("sat_logits", None) is None:
             return None
 
         y = target_ds[0] if isinstance(target_ds, (list, tuple)) else target_ds
         gt_bin = self._as_binary_foreground(y)  # [B, D, H, W]
 
-        # ===== 原版路径：所有尺度等权（gran_mode == 'off'）=====
+   
         if self.gran_mode == "off":
             loss_list = []
             for k, logits in aux["sat_logits"].items():
@@ -906,26 +797,24 @@ class nnUNetTrainerV2(nnUNetTrainer):
                 loss_list.append(loss)
             return (sum(loss_list) / len(loss_list)) if len(loss_list) else None
 
-        # ===== 门控路径：uniform / match / reverse =====
+
         avail_keys = [k for k, v in aux["sat_logits"].items() if v is not None]
         if len(avail_keys) == 0:
             return None
         B = next(iter(aux["sat_logits"].values())).shape[0]
 
-        # 每个样本的粒度档与聚焦尺度
         bins, gran_info = self._batch_granularity_bins(texts, gt_bin)
         focus = [self._scale_key_for_bin(b) for b in bins]
-        # 聚焦尺度若不在可用 key 中（如只返回了 high），该样本退化为均匀
         focus = [(f if (f in avail_keys) else None) for f in focus]
 
-        # 构造权重矩阵 w[key][b]
+     
         device = gt_bin.device
         weights = {}
         for k in avail_keys:
             wk = torch.empty(B, device=device)
             for b in range(B):
                 if focus[b] is None:
-                    wk[b] = 1.0                      # 未知/uniform：所有尺度等权
+                    wk[b] = 1.0                
                 else:
                     wk[b] = 1.0 if (k == focus[b]) else self.gran_off_weight
             weights[k] = wk
@@ -948,7 +837,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
             num = num + (wk * per_sample).sum()
             den = den + wk.sum()
 
-        # 一次性日志：粒度分布 + 模式
+     
         if not self._gran_logged:
             self._gran_logged = True
             dist = {b: bins.count(b) for b in sorted(set(bins))}
@@ -975,19 +864,19 @@ class nnUNetTrainerV2(nnUNetTrainer):
         else:
             raise RuntimeError(f"[SAT] Unexpected target shape: {y.shape}")
 
-    # === 方向1：分割-报告尺寸一致性损失 ===
+
     def _voxel_vol(self):
         if self._voxel_vol_cm3 is None:
             try:
                 sp = self.plans['plans_per_stage'][self.stage]['current_spacing']
                 self._voxel_vol_cm3 = float(np.prod([float(s) for s in sp])) / 1000.0
             except Exception:
-                self._voxel_vol_cm3 = 0.0028   # stage1 兜底
+                self._voxel_vol_cm3 = 0.0028   
         return self._voxel_vol_cm3
 
     @staticmethod
     def _tumor_touches_border(mask3d):
-        """mask3d: [D,H,W] bool。肿瘤是否触及 patch 任一面(=可能被裁剪)。"""
+
         if mask3d.sum() == 0:
             return True
         return bool(mask3d[0].any() or mask3d[-1].any() or
@@ -995,11 +884,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
                     mask3d[:, :, 0].any() or mask3d[:, :, -1].any())
 
     def _compute_size_consistency_maybe(self, seg_out, texts, target_ds):
-        """
-        seg_out: 网络分割输出(已 softmax)，取最高分辨率；[B, C, D, H, W]
-        以软肿瘤概率体积 → 等效球直径(cm)，与报告直径做 Huber。
-        仅对"有报告尺寸 且 肿瘤完整落在 patch 内"的样本施加。
-        """
+       
         if self.lambda_size <= 0 or texts is None:
             return None
         probs = seg_out[0] if isinstance(seg_out, (list, tuple)) else seg_out
@@ -1018,11 +903,11 @@ class nnUNetTrainerV2(nnUNetTrainer):
             m = self._size_re.search(texts[b] or "")
             if not m:
                 continue
-            if self._tumor_touches_border(gt_tumor[b]):  # 被裁剪/无瘤 → 跳过
+            if self._tumor_touches_border(gt_tumor[b]): 
                 continue
-            d_rep = float(m.group(1))                    # 报告直径 cm
-            v_pred = p_tumor[b].sum() * vvol             # 软体积 cm^3 (可微)
-            # 等效球直径 cm： d = 2*(3V/4π)^(1/3)
+            d_rep = float(m.group(1))                  
+            v_pred = p_tumor[b].sum() * vvol           
+        
             d_pred = 2.0 * (3.0 * v_pred / (4.0 * 3.141592653589793)).clamp(min=1e-8) ** (1.0 / 3.0)
             d_pred = d_pred * self.size_calib
             losses.append(F.huber_loss(d_pred, d_pred.new_tensor(d_rep), delta=self.size_huber))
@@ -1038,14 +923,9 @@ class nnUNetTrainerV2(nnUNetTrainer):
             return None
         return sum(losses) / len(losses)
 
-    # === add: Dense T–V Contrast (improved) ===
-    def _tvc_one_scale(self, pixP, tok, aH, gt_bin_full, target_ds, sct_attn=None):
-        """Compute TVC loss on a single pixel-feature map scale.
 
-        sct_attn: 可选 [B,L,N] SCT 分支A注意力(token→voxel)。给定时用它选锚点：
-                  beta_l = Σ_{n∈tumor} attn[l,n]（词覆盖肿瘤区域的程度），top-k 选锚。
-                  否则回退用 router 的 aH(alpha)。
-        """
+    def _tvc_one_scale(self, pixP, tok, aH, gt_bin_full, target_ds, sct_attn=None):
+     
         B, P, D, H, W = pixP.shape
         gt_bin = F.interpolate(gt_bin_full.unsqueeze(1).float(), size=(D, H, W), mode='nearest').squeeze(1)
 
@@ -1065,7 +945,6 @@ class nnUNetTrainerV2(nnUNetTrainer):
             topk = min(self.tvc_top_tokens, tok.shape[1])
             pos_mask_b = (gt_flat[b] > 0)
             if use_sct_anchor and pos_mask_b.any():
-                # 词→肿瘤体素 的注意力覆盖度 → 选锚(方向A,中性)
                 beta = sct_attn[b][:, pos_mask_b].sum(dim=1)     # [L]
                 idx_tok = torch.topk(beta, k=topk, dim=0, largest=True).indices
             else:
@@ -1144,7 +1023,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
             return None
         return sum(losses) / len(losses)
 
-    # -------------------- 训练主循环 --------------------
+   
 
     def run_iteration(self, data_generator, do_backprop=True, run_online_evaluation=False):
         data_dict = next(data_generator)
@@ -1157,12 +1036,12 @@ class nnUNetTrainerV2(nnUNetTrainer):
             data = to_cuda(data)
             target = to_cuda(target)
 
-        # 文本提示
+ 
         texts = self._batch_texts_from_datadict(data_dict)
 
         self.optimizer.zero_grad()
 
-        # --- Forward ---
+    
         if self.fp16:
             with autocast():
                 out = self.network(data, texts=texts)
@@ -1206,19 +1085,16 @@ class nnUNetTrainerV2(nnUNetTrainer):
 
         return l_total.detach().cpu().numpy()
 
-    # -------------------- SAT BCE（修复 repeat 维度错误） --------------------
+  
 
     def _compute_sat_loss_if_any(self, sat_logits, target):
-        """
-        sat_logits: [B, L2, D, H, W]（来自网络；若为 None 直接返回 None）
-        target: nnU-Net 的目标，通常是一个 list，对应深监督各层；我们拿最高分辨率 target[0]
-        """
+      
         if sat_logits is None:
             return None
 
-        # 取 full-res GT
+     
         y = target[0] if isinstance(target, (list, tuple)) else target
-        # 可能是 [B, C, D, H, W] 的 one-hot，也可能是 [B, D, H, W] 的整型标签/二值
+       
         if y.ndim == 5:
             B, C, D, H, W = y.shape
             if C == 1:
@@ -1233,32 +1109,27 @@ class nnUNetTrainerV2(nnUNetTrainer):
         else:
             raise RuntimeError(f"[SAT] Unexpected target shape: {y.shape}")
 
-        # 对齐维度 -> [B, L2, D, H, W]
         B2, L2 = sat_logits.shape[:2]
         assert gt_bin.shape[0] == B2, f"[SAT] batch mismatch: GT={gt_bin.shape[0]} vs logits={B2}"
         gt_rep = gt_bin.unsqueeze(1).repeat(1, L2, 1, 1, 1)
 
         return F.binary_cross_entropy_with_logits(sat_logits, gt_rep, reduction='mean')
 
-    # -------------------- 深监督标签兜底（偶发 target 非 list 时使用） --------------------
 
     def _ensure_ds_targets(self, target, seg_out):
-        """
-        - 如果 target 已经是 list/tuple（来自默认增强管线的 downsample_seg_for_ds），原样返回
-        - 否则根据 seg_out 的各尺度空间大小自动插值构造
-        """
+       
         if isinstance(target, (list, tuple)):
             return target
 
-        # seg_out 可能是单张 Tensor 或 tuple(list)
+      
         outs = seg_out if isinstance(seg_out, (list, tuple)) else [seg_out]
 
-        # 统一把 label 转为 float 做插值（最近邻），再还原 dtype
+       
         orig_dtype = target.dtype
-        is_channel_first = (target.ndim == outs[0].ndim)  # [B,1,D,H,W] vs [B,D,H,W]
+        is_channel_first = (target.ndim == outs[0].ndim)  
         ds_list = []
         for o in outs:
-            _, _, *sp = o.shape  # 目标空间大小
+            _, _, *sp = o.shape  
             if target.ndim == len(sp) + 2:  # [B,1,D,H,W]
                 y = F.interpolate(target.float(), size=sp, mode='nearest')
             elif target.ndim == len(sp) + 1:  # [B,D,H,W]
@@ -1269,7 +1140,7 @@ class nnUNetTrainerV2(nnUNetTrainer):
 
         return ds_list
 
-    # -------------------- 其它原版函数 --------------------
+  
 
     def do_split(self):
         if self.fold == "all":
@@ -1391,24 +1262,24 @@ class nnUNetTrainerV2(nnUNetTrainer):
             ret = super().run_training()
             return ret
         finally:
-            # —— 无论是否异常都确保把增强管线彻底结束，防止后台线程在退出时报错 ——
+        
             for name in ("tr_gen", "val_gen", "dl_tr", "dl_val"):
                 gen = getattr(self, name, None)
                 if gen is None:
                     continue
-                # 关闭 pin_memory，防止 DataLoader hold 住 pinned 缓冲
+    
                 try:
                     if hasattr(gen, "pin_memory"):
                         gen.pin_memory = False
                 except Exception:
                     pass
-                # 通知 worker 退出
+          
                 try:
                     if hasattr(gen, "abort_event"):
                         gen.abort_event.set()
                 except Exception:
                     pass
-                # 标准 finish
+        
                 try:
                     if hasattr(gen, "_finish"):
                         gen._finish()
