@@ -11,7 +11,7 @@ from typing import Optional, List
 import os
 import re
 
-# === SAT 模块：相对导入（确保本目录下有 sat_attach.py 与 __init__.py） ===
+
 from .sat_attach import (
     SATTextEncoder, MultiScalePool, SATQueryDecoder, SATDotProductHead, TokenToScaleRouter, CrossAttnFuse, ScaleCondText, ScaleCondTextConcat, ScaleCondTextDot, ScaleCondTextQCat, ScaleCondQueryConcat, SemQueryXAttn, DecQueryXAttn, QueryCrossInject
 )
@@ -309,49 +309,39 @@ class Generic_UNet(SegmentationNetwork):
         if self.upscale_logits:
             self.upscale_logits_ops = nn.ModuleList(self.upscale_logits_ops)
 
-        # === SAT 模块（最小侵入：仅在 3D 启用） ===
         self.use_sat = (self.conv_op == nn.Conv3d)
         self.sat_dim = int(os.getenv("NNUNET_SAT_DIM", "64"))
         self.sat_heads_num = int(os.getenv("NNUNET_SAT_NHEAD", "8"))
         self.sat_layers = int(os.getenv("NNUNET_SAT_NLAYERS", "1"))
 
-        # T2S/TVC 开关与路由参数
+    
         self.t2s_enable = bool(int(os.getenv("NNUNET_T2S_ENABLE", "1")))
         self.t2s_rule_strength = float(os.getenv("NNUNET_T2S_RULE", "0.6"))
         self.tvc_enable = bool(int(os.getenv("NNUNET_TVC_ENABLE", "1")))
-        # 文本编码器（改为 CLIP 文本塔）
+  
 
         default_text_model = os.getenv("NNUNET_TEXT_MODEL", "openai/clip-vit-base-patch32")
 
 
         if self.use_sat:
-            # 文本编码器
             self.sat_text = SATTextEncoder(
                 model_name=default_text_model,
                 freeze=bool(int(os.getenv("NNUNET_TEXT_FREEZE", "1"))),
                 max_len=int(os.getenv("NNUNET_TEXT_MAXLEN", "77")),  # CLIP 常用 77
                 proj_dim=self.sat_dim
             )
-            # 可选：打印一行确认加载的是 CLIP
             print(f"[SAT] Text model = {getattr(self.sat_text.encoder, 'name_or_path', 'n/a')} "
                   f"({self.sat_text.encoder.__class__.__name__}), proj_dim={self.sat_dim}")
-
-            # 编码器多尺度通道数（包含 bottleneck）
             enc_channels = [blk.output_channels for blk in self.conv_blocks_context[:-1]]
             enc_channels.append(self.conv_blocks_context[-1][-1].output_channels)  # bottleneck
             self.sat_pool = MultiScalePool(enc_channels, d_model=self.sat_dim)
             self.sat_qdec = SATQueryDecoder(d_model=self.sat_dim, nhead=self.sat_heads_num, num_layers=self.sat_layers)
-
-            # 选择 3 个尺度（low/mid/high）
             U = len(self.tu)
             self.u_low = max(0, min(U - 1, int(os.getenv("NNUNET_T2S_LOW", "0"))))
             self.u_mid = max(0, min(U - 1, int(os.getenv("NNUNET_T2S_MID", str(U // 2)))))
             self.u_high = max(0, min(U - 1, int(os.getenv("NNUNET_T2S_HIGH", str(U - 1)))))
-
-            # 路由器与各尺度 head
             self.token_router = TokenToScaleRouter(d_model=self.sat_dim, rule_strength=self.t2s_rule_strength)
             self._loc_out_channels = [blk[-1].output_channels for blk in self.conv_blocks_localization]
-            # === 语义 query 生成：cross-attn 版（用 encoder 集成做 K/V，替代 router 的 softmax 加权）===
             self.sem_xattn_enable = bool(int(os.getenv("NNUNET_SEM_XATTN", "0")))
             self.sem_levels = int(os.getenv("NNUNET_SEM_LEVELS", "3"))   # 学习几个 query
             if self.sem_xattn_enable:
@@ -359,9 +349,6 @@ class Generic_UNet(SegmentationNetwork):
                 print(f"[SEMX] semantic query via cross-attn over (text + encoder集成), n_levels={self.sem_levels}")
             else:
                 self.sem_xattn = None
-
-            # === 逐层 query 注入：第 i 个 query 调制第 i 个解码层 ===
-            # NNUNET_QINJECT=1 开启；MODE=cross(真cross-attn,每层attend全部query) 或 film(逐query FiLM)。
             self.qinject_enable = bool(int(os.getenv("NNUNET_QINJECT", "0")))
             self.qinject_mode = os.getenv("NNUNET_QINJECT_MODE", "cross").strip().lower()
             if self.qinject_enable:
@@ -373,7 +360,7 @@ class Generic_UNet(SegmentationNetwork):
                         str(u): QueryCrossInject(self._loc_out_channels[u], self.sat_dim, self.sat_heads_num)
                         for u in self.qinject_stages})
                     self.qinject_film = None
-                else:  # film
+                else:  
                     def _mk_qfilm(c):
                         m = nn.Sequential(nn.Linear(self.sat_dim, self.sat_dim), nn.ReLU(inplace=True),
                                           nn.Linear(self.sat_dim, 2 * c))
@@ -393,9 +380,7 @@ class Generic_UNet(SegmentationNetwork):
                 "high": SATDotProductHead(dec_feat_c=self._loc_out_channels[self.u_high], d_model=self.sat_dim),
             })
 
-            # === FiLM：用文本 query 调制解码器特征（让文本真正进入分割主干）===
-            # NNUNET_FILM=1 开启。每个尺度一个 MLP: query[P] -> (gamma[C], beta[C])
-            # 施加 x = (1 + gamma) * x + beta，(1+gamma) 使初始约为恒等变换。
+ 
             self.film_enable = bool(int(os.getenv("NNUNET_FILM", "0")))
             if self.film_enable:
                 def _make_film(c):
@@ -408,12 +393,11 @@ class Generic_UNet(SegmentationNetwork):
                     "mid":  _make_film(self._loc_out_channels[self.u_mid]),
                     "high": _make_film(self._loc_out_channels[self.u_high]),
                 })
-                # 末层零初始化：训练开始时 gamma=beta=0 → 完全恒等，稳定起步
+       
                 for m in self.film_gen.values():
                     nn.init.zeros_(m[-1].weight)
                     nn.init.zeros_(m[-1].bias)
                 self._film_u2key = {self.u_low: "low", self.u_mid: "mid", self.u_high: "high"}
-                # FiLM 的尺寸门控（match/reverse），与 trainer 侧一致，用文本解析尺寸（推理时也可用）
                 self.film_mode = os.getenv("NNUNET_GRAN_MODE", "off").strip().lower()
                 self.film_thr_cm = float(os.getenv("NNUNET_FILM_THR_CM", "4.38"))
                 self._film_size_re = re.compile(
@@ -422,9 +406,6 @@ class Generic_UNet(SegmentationNetwork):
                       f"u_high={self.u_high}; mode={self.film_mode}, thr={self.film_thr_cm}cm")
             else:
                 self.film_gen = None
-
-            # === Cross-Attention 融合：解码器特征(Q) 交叉注意 CLIP 文本 token(K/V) ===
-            # NNUNET_XATTN=1 开启。NNUNET_XATTN_STAGES 指定解码层(默认全部层)；把文本按空间位置注入主干。
             self.xattn_enable = bool(int(os.getenv("NNUNET_XATTN", "0")))
             if self.xattn_enable:
                 U = len(self.tu)
@@ -440,15 +421,9 @@ class Generic_UNet(SegmentationNetwork):
                 self.xattn = None
                 self.xattn_stages = []
 
-            # === Scale-Conditioned Text（尺度条件化文本，双向）===
-            # NNUNET_SCT=1 开启。NNUNET_SCT_STAGES 指定注入的解码层(默认 0/1/2)。
-            # NNUNET_SCT_SRC=decoder(默认) | encoder：分支A 的 K/V 用 decoder 还是对应尺度的 encoder skip。
+        
             self.sct_enable = bool(int(os.getenv("NNUNET_SCT", "0")))
             self.sct_src = os.getenv("NNUNET_SCT_SRC", "decoder").strip().lower()
-            # === 融合方式：xattn(默认,双向cross-attn) | dotcat(VoxTell式点积图concat)
-            #     | qcat(语义query broadcast-concat) | qcat_dec(query 由本层decoder特征现算)
-            #     | qcat_sct(分支A复用SCT，分支B改broadcast-concat；与 xattn 严格嵌套)
-            #     | concat(文本均值broadcast-concat) | concat_replace(直接替换) ===
             self.sct_mode = os.getenv("NNUNET_SCT_MODE", "xattn").strip().lower()
             if self.sct_mode not in ("xattn", "concat", "concat_replace",
                                      "dotcat", "dotcat_perlevel",
@@ -473,15 +448,13 @@ class Generic_UNet(SegmentationNetwork):
                 if (_concat or _dotcat or _qcat) and self.sct_src == "encoder":
                     print(f"[SCT] Warning: NNUNET_SCT_SRC=encoder 在 {self.sct_mode} 模式下无意义，已忽略")
                     self.sct_src = "decoder"
-                # decoder 层 u 对应的 encoder skip = skips[-(u+1)] = skips[U-1-u]，通道 enc_channels[U-1-u]
                 def _enc_feat_c(u):
                     if self.sct_src != "encoder":
                         return None
                     idx = U - 1 - u
                     return enc_channels[idx] if 0 <= idx < len(enc_channels) else None
                 if _qsct:
-                    # 分支A 照抄 SCT（保留 token→voxel 注意力，DVC_ANCHOR=sct 可用），
-                    # 分支B 换成 broadcast-concat；与 xattn 只差分支B，严格嵌套对照
+    
                     _unorm = bool(int(os.getenv("NNUNET_SCT_CONCAT_NORM", "0")))
                     _qmode = "replace" if os.getenv("NNUNET_SCT_QCAT_REPLACE", "0") == "1" else "residual"
                     _cdir = os.getenv("NNUNET_SCT_COS_DIR", "pix2sem").strip().lower()
@@ -504,9 +477,9 @@ class Generic_UNet(SegmentationNetwork):
                               "会被 InstanceNorm 精确抵消，文本贡献恒等于 0（实测 ~1.9e-06）。"
                               "本次运行等价于 text-free baseline，请勿据此下消融结论。")
                 elif _qcat:
-                    # 语义 query broadcast 到该层空间尺寸 → 与视觉 concat → 1x1 conv 投回 C
+            
                     _G = 1 if _qdec else (self.sem_levels if self.sem_xattn_enable else 3)
-                    # ⚠ InstanceNorm 会精确消掉空间常数的语义项，默认关掉；设 1 仅为复现参考实现
+    
                     _unorm = bool(int(os.getenv("NNUNET_SCT_CONCAT_NORM", "0")))
                     _qmode = "replace" if os.getenv("NNUNET_SCT_QCAT_REPLACE", "0") == "1" else "residual"
                     _lvl = {u: i for i, u in enumerate(self.sct_stages)} if _perlevel else {}
@@ -522,7 +495,7 @@ class Generic_UNet(SegmentationNetwork):
                         for u in self.sct_stages
                     })
                     if _qdec:
-                        # 全网共享一份：逐层独占会把梯度路径切太细（见 dotcat_perlevel 的教训）
+                    
                         self.sct_qdec = DecQueryXAttn(self.sat_dim, nhead=self.sat_heads_num)
                         self.sct_qdec_kv = os.getenv("NNUNET_SCT_QDEC_KV", "dec").strip().lower()
                         if self.sct_qdec_kv not in ("dec", "decenc"):
@@ -539,10 +512,10 @@ class Generic_UNet(SegmentationNetwork):
                               "会被 InstanceNorm 精确抵消，文本贡献恒等于 0（实测 ~1.9e-06）。"
                               "本次运行等价于 text-free baseline，请勿据此下消融结论。")
                 elif _dotcat:
-                    # G = 语义向量个数：sem_xattn 开时 = SEM_LEVELS，否则用 router 的 3 档
+           
                     _G = self.sem_levels if self.sem_xattn_enable else 3
                     _dscale = bool(int(os.getenv("NNUNET_SCT_DOT_SCALE", "0")))
-                    # perlevel：按注入层在 sct_stages 里的位次分配语义向量(与 qinject 同约定)
+             
                     _lvl = {u: i for i, u in enumerate(self.sct_stages)} if _perlevel else {}
                     if _perlevel and _G < len(self.sct_stages):
                         print(f"[SCT] Warning: perlevel 需要 G>=注入层数，当前 G={_G} < "
@@ -588,16 +561,11 @@ class Generic_UNet(SegmentationNetwork):
                 self.sct = None
                 self.sct_stages = []
 
-            # === DVC 锚点来源：alpha(默认,router权重) | sct(用SCT分支A的token→voxel注意力选锚) ===
+       
             self.dvc_anchor = os.getenv("NNUNET_DVC_ANCHOR", "alpha").strip().lower()
-            # concat 融合没有分支A，产不出 token→voxel 注意力图，sct 锚点不可用
-            # （qcat_sct 保留了分支A，所以它和 xattn 一样可用）
             if self.dvc_anchor == "sct" and getattr(self, "sct_mode", "xattn") not in ("xattn", "qcat_sct", "qcat_sct_cos"):
                 print("[SCT] Warning: concat 模式无 token→voxel 注意力，NNUNET_DVC_ANCHOR=sct 回退 alpha")
                 self.dvc_anchor = "alpha"
-
-            # === DVC 全层：为指定解码层建独立投影头(仅供 DVC 取 pixP)，突破 low/mid/high 三层限制 ===
-            # NNUNET_DVC_STAGES="0,1,2,3,4,5" 开启全层；默认空=沿用经典 3 层路径，行为不变。
             _dst = os.getenv("NNUNET_DVC_STAGES", "").strip()
             if _dst:
                 U = len(self.tu)
@@ -616,11 +584,6 @@ class Generic_UNet(SegmentationNetwork):
             self.apply(self.weightInitializer)
 
     def _film_focus_keys(self, texts):
-        """
-        为每个样本决定 FiLM 施加的尺度 key（'low'/'mid'/'high' 或 None）。
-        由文本解析病灶尺寸：大(>=thr)→粗尺度, 小(<thr)→细尺度；match/reverse 决定方向。
-        解析不到尺寸的样本返回 None（不调制，中性）。
-        """
         focus = []
         for t in texts:
             m = self._film_size_re.search(t or "")
@@ -637,14 +600,12 @@ class Generic_UNet(SegmentationNetwork):
         return focus
 
     def _apply_film(self, x, key, q, focus_keys):
-        """在尺度 key 上，用 query q 生成 (gamma,beta) 调制 x；仅对 focus==key 的样本施加。"""
         B = x.shape[0]
         gb = self.film_gen[key](q.reshape(B, -1))          # [B, 2C]
         C = gb.shape[1] // 2
         gamma, beta = gb[:, :C], gb[:, C:]                 # [B,C]
         shape = (B, C) + (1,) * (x.dim() - 2)
         modulated = (1.0 + gamma.view(shape)) * x + beta.view(shape)
-        # 逐样本门控：focus==key 的样本用调制结果，其余保持原样
         sel = x.new_zeros((B,) + (1,) * (x.dim() - 1))
         for b in range(B):
             if focus_keys is not None and focus_keys[b] == key:
@@ -668,33 +629,25 @@ class Generic_UNet(SegmentationNetwork):
         # bottleneck
         x = self.conv_blocks_context[-1](x)
         enc_feats_for_sat.append(x)
-
-        # === SAT 查询构造（稳健版本） ===
         have_text = (self.use_sat and (texts is not None) and self.t2s_enable)
         q_low = q_mid = q_high = None
         tokens_norm = alpha_high = None
         kv = None
         sem_q = None
         if have_text:
-            # 1) 文本编码：tok=[B,L,P]；q_init=[B,P] 作为兜底
             tok, q_init = self.sat_text(texts)
-
-            # 2) K/V
             kv = self.sat_pool(enc_feats_for_sat)  # [B,S,P]
-
-            # 3) 语义 query 生成（router-softmax 或 cross-attn 版）
             route = self.token_router(tok, texts)
             tokens_norm = route["tokens_norm"]    # [B,L,P] (TVC 需要)
             alpha_all   = route["alpha"]          # [B,L,3]
             alpha_high  = alpha_all[:, :, 2]      # [B,L] (for TVC)
             if self.sem_xattn is not None:
-                # 用 cross-attn 生成语义 query：query 去注意「文本 token + encoder 集成(kv)」
                 q_by_cat = self.sem_xattn(tok, kv)   # [B,N,P]
             else:
                 q_by_cat = route["q_by_cat"]         # [B,3,P] router softmax 加权
             sem_q = q_by_cat                         # [B,N,P] 供逐层 query 注入使用
 
-            # 4) 兜底，保证每一类非空
+
             def _ensure_nonzero(q_cat, q_init_vec, eps=1e-8):
                 q_cat = torch.nan_to_num(q_cat, nan=0.0, posinf=0.0, neginf=0.0)
                 bad = (q_cat.norm(dim=-1) < eps).squeeze(1)   # [B]
@@ -711,16 +664,15 @@ class Generic_UNet(SegmentationNetwork):
             q1 = F.normalize(q1, dim=-1, eps=1e-8).to(kv.device)
             q2 = F.normalize(q2, dim=-1, eps=1e-8).to(kv.device)
 
-            # 5) 解码得到最终 query
             q_low  = self.sat_qdec(q0, kv)   # [B,1,P]
             q_mid  = self.sat_qdec(q1, kv)   # [B,1,P]
             q_high = self.sat_qdec(q2, kv)   # [B,1,P]
-        # === /SAT ===
+     
 
         # decoder
         aux_logits = {}
         tvc_cache = None
-        # FiLM: 逐样本决定各自施加的尺度（基于文本尺寸 + match/reverse）
+  
         film_on = have_text and (self.film_gen is not None)
         film_focus = self._film_focus_keys(texts) if film_on else None
         xattn_on = have_text and (self.xattn is not None) and (tok is not None)
@@ -731,7 +683,7 @@ class Generic_UNet(SegmentationNetwork):
             x = torch.cat((x, skips[-(u + 1)]), dim=1)
             x = self.conv_blocks_localization[u](x)
 
-            # === 逐层 query 注入：第 i 个 query → 第 i 个解码层 ===
+     
             if qinject_on and (u in self.qinject_stages):
                 i = self.qinject_stages.index(u)
                 if i < sem_q.shape[1]:
@@ -745,23 +697,19 @@ class Generic_UNet(SegmentationNetwork):
                         shp = (x.shape[0], C) + (1,) * (x.dim() - 2)
                         x = (1.0 + gamma.view(shp)) * x + beta.view(shp)
 
-            # === Scale-Conditioned Text：文本随尺度自适应，再回注调制（可配层）===
+   
             if sct_on and (str(u) in self.sct):
                 _dvc_layer = (self.dvc_heads is not None and str(u) in self.dvc_heads)
                 _want_attn = (getattr(self, "dvc_anchor", "alpha") == "sct"
                               and self.tvc_enable
                               and (u in (self.u_low, self.u_mid, self.u_high) or _dvc_layer))
-                # encoder 模式：分支A 用该 decoder 层对应的 encoder skip 特征作 K/V
+            
                 _enc_feat = skips[-(u + 1)] if getattr(self, "sct_src", "decoder") == "encoder" else None
                 _kw = {"enc_feat": _enc_feat}
-                # dotcat：语义向量当 G 个"类别原型"与视觉逐 voxel 点积，需额外传 sem_q
-                # qcat  ：语义向量 broadcast 到空间尺寸后与视觉 concat，同样需要 sem_q
-                # (perlevel 也走这里，取哪个向量由模块内的 level_idx 决定)
                 _m = getattr(self, "sct_mode", "xattn")
                 if _m in ("dotcat", "dotcat_perlevel", "qcat", "qcat_perlevel"):
                     _kw["sem_q"] = sem_q
                 elif _m == "qcat_dec" and self.sct_qdec is not None:
-                    # 真 scale-conditioned：用本层 decoder 特征现算语义向量 [B,1,P]
                     _dkv = self.sct[str(u)].dec_pool(x)
                     if self.sct_qdec_kv == "decenc" and kv is not None:
                         _dkv = torch.cat([kv, _dkv], dim=1)
@@ -770,11 +718,9 @@ class Generic_UNet(SegmentationNetwork):
                     x, _sct_attn_u = self.sct[str(u)](x, tok, return_attn=True, **_kw)
                 else:
                     x, _sct_attn_u = self.sct[str(u)](x, tok, **_kw), None
-                # concat 融合不产注意力图，_sct_attn_u 为 None 时跳过缓存
                 if _sct_attn_u is not None:
                     if tvc_cache is None:
                         tvc_cache = {}
-                    # 按 DVC 尺度名缓存 SCT 分支A注意力(token→voxel)[B,L,N]；detach 只当选择信号
                     _sa = _sct_attn_u.detach()
                     if u == self.u_high:
                         tvc_cache["sct_attn_high"] = _sa
@@ -785,11 +731,11 @@ class Generic_UNet(SegmentationNetwork):
                     if _dvc_layer:
                         tvc_cache[f"sct_attn_layer_{u}"] = _sa
 
-            # === Cross-Attention：文本 token 按空间位置注入解码器特征（可覆盖全部层）===
+
             if xattn_on and (str(u) in self.xattn):
                 x = self.xattn[str(u)](x, tok)
 
-            # === FiLM：文本调制解码器特征（在 seg 输出之前，真正影响分割）===
+ 
             if film_on:
                 if u == self.u_low and q_low is not None:
                     x = self._apply_film(x, "low", q_low, film_focus)
@@ -798,7 +744,7 @@ class Generic_UNet(SegmentationNetwork):
                 if u == self.u_high and q_high is not None:
                     x = self._apply_film(x, "high", q_high, film_focus)
 
-            # 注入 SAT heads
+    
             if have_text:
                 if u == self.u_low and q_low is not None:
                     aux_logits["low"] = self.sat_heads_map["low"](x, q_low)
@@ -824,7 +770,7 @@ class Generic_UNet(SegmentationNetwork):
                             tvc_cache = {}
                         tvc_cache.update({"pixP": pixP, "tokens_norm": tokens_norm, "alpha_high": alpha_high})
 
-                # === DVC 全层：为 dvc_stages 中的层缓存独立投影 pixP(+可选SCT注意力) ===
+   
                 if self.tvc_enable and self.dvc_heads is not None and (str(u) in self.dvc_heads):
                     if tvc_cache is None:
                         tvc_cache = {"tokens_norm": tokens_norm, "alpha_high": alpha_high}
@@ -844,7 +790,7 @@ class Generic_UNet(SegmentationNetwork):
         else:
             out_tuple = seg_outputs[-1]
 
-        # 返回 (seg, aux) 以供 Trainer 读取 SAT/TVC（保持向后兼容）
+
         if have_text and (len(aux_logits) > 0 or tvc_cache is not None):
             aux = {"sat_logits": aux_logits if len(aux_logits) > 0 else None,
                    "tvc_cache": tvc_cache}
